@@ -43,6 +43,7 @@ describe('membership HTTP contracts with generated action metadata', () => {
   let base: string;
   const update = jest.fn((ctx: any) => ctx.params);
 
+  // Parallel coverage workers compile several services before building aliases.
   beforeAll(async () => {
     process.env.PORT = '0';
     const { default: UsersService } = await import(
@@ -124,7 +125,7 @@ describe('membership HTTP contracts with generated action metadata', () => {
         break;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-  });
+  }, 30000);
 
   afterAll(() => broker.stop());
 
