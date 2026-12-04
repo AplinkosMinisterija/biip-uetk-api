@@ -8,7 +8,6 @@ import { gisConfig } from '../knexfile';
 import DbConnection from '../mixins/database.mixin';
 import { throwBadRequestError } from '../types';
 
-import { snakeCase } from 'lodash';
 import PostgisMixin from 'moleculer-postgis';
 import {
   getDamOfLandsQuery,
@@ -17,9 +16,15 @@ import {
   getHidroPowerPlantsQuery,
   getLakesAndPondsQuery,
   getRiversQuery,
-  parseToJsonIfNeeded,
   buildSearchCondition,
 } from '../utils';
+import {
+  objectListFields,
+  objectListFilter,
+  objectListQuery,
+  objectSearchColumns,
+  validateObjectListParams,
+} from '../utils/object-list-query';
 import { AuthType } from './api.service';
 const tableName = 'publishing.uetkMerged';
 
@@ -231,30 +236,63 @@ export default class ObjectsService extends moleculer.Service {
     ctx: Context<{
       search?: string;
       searchFields: string[];
-      query: any;
+      query?: unknown;
+      filter?: unknown;
+      [key: string]: unknown;
     }>
   ) {
-    const { search, searchFields } = ctx.params;
-    const query = parseToJsonIfNeeded(ctx.params.query);
-    delete ctx.params.search;
-    delete ctx.params.searchFields;
-
-    if (/[;%]/gi.test(search)) {
-      throwBadRequestError('Invalid search', { search });
+    const {
+      search,
+      searchFields,
+      query: inputQuery,
+      filter,
+      ...params
+    } = ctx.params;
+    const fields = objectListFields(this.settings.fields);
+    const query = objectListQuery(inputQuery, fields);
+    validateObjectListParams(params, fields);
+    const { offset } = this.sanitizeParams(
+      { page: params.page, pageSize: params.pageSize },
+      { list: true }
+    );
+    if (!Number.isSafeInteger(offset)) {
+      throwBadRequestError('Invalid object list pagination');
     }
 
-    const textQuery =
-      search &&
-      buildSearchCondition(
-        searchFields.map((field) =>
-          snakeCase(this.settings.fields?.[field]?.columnName || field)
-        ),
-        search
-      );
+    const columns = objectSearchColumns(searchFields, fields);
+
+    if (search && (!columns.length || /[;%\0]/.test(search))) {
+      throwBadRequestError('Invalid search');
+    }
+
+    if (filter !== undefined && filter !== '') {
+      // Reuse the filter mixin once before list sanitizes the assembled query.
+      const { query: filterQuery } = this.sanitizeParams({
+        filter: objectListFilter(filter, fields),
+      });
+      for (const operator of ['$and', '$or']) {
+        if (!filterQuery[operator]?.length) continue;
+        const conditions = filterQuery[operator].map(
+          (condition: Record<string, unknown>) =>
+            Object.fromEntries(
+              Object.entries(condition).map(([field, value]) => [
+                fields.get(field).column,
+                value,
+              ])
+            )
+        );
+        query[operator] = [
+          ...((query[operator] as unknown[]) || []),
+          ...conditions,
+        ];
+      }
+    }
+
+    if (search) query.$raw = buildSearchCondition(columns, search);
 
     return ctx.call('objects.list', {
-      ...ctx.params,
-      query: { ...(query || {}), ...(search ? { $raw: textQuery } : {}) },
+      ...params,
+      query,
       sort: 'name',
     });
   }

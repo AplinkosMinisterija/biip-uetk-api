@@ -20,6 +20,7 @@ import {
   FieldHookCallback,
   NOTIFY_ADMIN_EMAIL,
   TENANT_FIELD,
+  throwBadRequestError,
   throwValidationError,
 } from '../types';
 import {
@@ -81,6 +82,23 @@ export const RequestFormat = {
 const VISIBLE_TO_USER_SCOPE = 'visibleToUser';
 
 const AUTH_PROTECTED_SCOPES = [...COMMON_DEFAULT_SCOPES, VISIBLE_TO_USER_SCOPE];
+
+const requestIdParam = [{ type: 'number' }, { type: 'string' }];
+
+function parseRequestId(value: unknown): number {
+  const id =
+    typeof value === 'number' ||
+    (typeof value === 'string' && /^\d+$/.test(value))
+      ? Number(value)
+      : NaN;
+
+  // The requests primary key is a PostgreSQL integer.
+  if (!Number.isInteger(id) || id < 1 || id > 2147483647) {
+    throwBadRequestError('Invalid request ID');
+  }
+
+  return id;
+}
 
 const populatePermissions = (field: string) => {
   return function (
@@ -355,6 +373,7 @@ async function validatePurposeValue({ params, value }: FieldHookCallback) {
   hooks: {
     before: {
       create: ['validateStatusChange'],
+      get: 'validateGetId',
       update: ['validateStatusChange'],
     },
   },
@@ -368,6 +387,11 @@ async function validatePurposeValue({ params, value }: FieldHookCallback) {
   },
 })
 export default class RequestsService extends moleculer.Service {
+  @Method
+  validateGetId(ctx: Context<{ id: number | string }>) {
+    ctx.params.id = parseRequestId(ctx.params.id);
+  }
+
   @Action({
     rest: 'GET /:id/history',
     params: {
@@ -419,65 +443,74 @@ export default class RequestsService extends moleculer.Service {
 
   @Action({
     params: {
-      id: {
-        type: 'number',
-        convert: true,
-      },
+      id: requestIdParam,
     },
     rest: 'POST /:id/generate',
     timeout: 0,
   })
-  async generatePdf(ctx: Context<{ id: number }>) {
-    const flow: any = await ctx.call('jobs.requests.initiatePdfGenerate', {
-      id: ctx.params.id,
-    });
-
-    return {
-      generating: !!flow?.job?.id,
-    };
+  generatePdf(ctx: Context<{ id: number | string }>) {
+    return this.enqueueGeneration(ctx, 'initiatePdfGenerate');
   }
 
   @Action({
     params: {
-      id: { type: 'number', convert: true },
+      id: requestIdParam,
     },
     rest: 'POST /:id/generate-gdb',
     timeout: 0,
   })
-  async generateGdb(ctx: Context<{ id: number }>) {
-    // Mirror generatePdf: delegate to jobs.requests so the actual GeoJSON
-    // assembly + tools.makeGdb + MinIO upload runs as a BullMQ job with
-    // automatic retry (5 attempts via bullmq settings). Without this,
-    // a transient tools-service outage would leave the request stuck in
-    // APPROVED with no generatedFile and no audit trail.
-    const flow: any = await ctx.call('jobs.requests.initiateGdbGenerate', {
-      id: ctx.params.id,
-    });
-
-    return {
-      generating: !!flow?.job?.id,
-    };
+  generateGdb(ctx: Context<{ id: number | string }>) {
+    return this.enqueueGeneration(ctx, 'initiateGdbGenerate');
   }
 
   @Action({
     params: {
-      id: { type: 'number', convert: true },
+      id: requestIdParam,
     },
     rest: 'POST /:id/generate-geojson',
     timeout: 0,
   })
-  async generateGeoJson(ctx: Context<{ id: number }>) {
-    // Same shape as generateGdb — delegate to a BullMQ job so the tools
-    // call (reproject 3346 → 4326) + MinIO upload can retry on transient
-    // failures and so a 5xx from tools doesn't leave the request stuck
-    // in APPROVED without a generatedFile.
-    const flow: any = await ctx.call('jobs.requests.initiateGeoJsonGenerate', {
-      id: ctx.params.id,
+  generateGeoJson(ctx: Context<{ id: number | string }>) {
+    return this.enqueueGeneration(ctx, 'initiateGeoJsonGenerate');
+  }
+
+  @Method
+  async enqueueGeneration(ctx: Context<{ id: number | string }>, action: string) {
+    const id = parseRequestId(ctx.params.id);
+    const request: Request = await ctx.call('requests.resolve', {
+      id,
+      throwIfNotExist: true,
+      populate: 'geom',
     });
 
-    return {
-      generating: !!flow?.job?.id,
-    };
+    if (request.status !== RequestStatus.APPROVED) {
+      throwValidationError('Request must be approved before generation');
+    }
+
+    const objects = request.objects ?? [];
+    if (!Array.isArray(objects) || objects.some((object) => object == null)) {
+      throwValidationError('Invalid request object selection');
+    }
+
+    const cadastralIds = objects
+      .filter((object) => object.type === 'CADASTRAL_ID' && !!object.id)
+      .map((object) => object.id);
+    if (
+      cadastralIds.some((id) =>
+        typeof id === 'string' ? id.includes('\0') : !Number.isFinite(id)
+      )
+    ) {
+      throwValidationError('Invalid cadastral ID in request object selection');
+    }
+    if (!cadastralIds.length && !request.geom?.features?.length) {
+      throwValidationError('Request must contain cadastral IDs or an area');
+    }
+
+    const flow: { job?: { id?: string } } = await ctx.call(
+      `jobs.requests.${action}`,
+      { id }
+    );
+    return { generating: !!flow?.job?.id };
   }
 
   @Action({
@@ -680,13 +713,15 @@ export default class RequestsService extends moleculer.Service {
 
     if (request.generatedFile) return;
 
+    let action = 'requests.generatePdf';
     if (request.data?.format === RequestFormat.GDB) {
-      this.broker.call('requests.generateGdb', { id: request.id });
+      action = 'requests.generateGdb';
     } else if (request.data?.format === RequestFormat.GEOJSON) {
-      this.broker.call('requests.generateGeoJson', { id: request.id });
-    } else {
-      this.broker.call('requests.generatePdf', { id: request.id });
+      action = 'requests.generateGeoJson';
     }
+    this.broker.call(action, { id: request.id }).catch((error) => {
+      this.logger.error('Could not start automatic request generation', error);
+    });
     return request;
   }
 

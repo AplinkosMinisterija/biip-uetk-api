@@ -17,8 +17,9 @@ function stripClientRaw(_ctx: Context, _route: any, req: any) {
 }
 
 // With `mappingPolicy: 'all'` any `/<service>/<action>` URL reaches its action.
-// Only actions meant for HTTP (those with a `rest` definition) may be reached
-// that way; internal ones (minio.*, seed.*, users.update, ...) have no `rest`.
+// Membership actions must use declared aliases: database mixins also attach
+// `rest` metadata to actions which are not a direct HTTP interface.
+// Other existing REST action-name paths remain compatible with clients.
 // Declared aliases (autoAliases from `rest` and the `aliases` below) are not
 // affected, so every documented endpoint keeps working.
 export function blockInternalActions(
@@ -28,7 +29,11 @@ export function blockInternalActions(
   _res: any,
   alias: any
 ) {
-  if (alias?._notDefined && !req.$action?.rest) {
+  if (
+    alias?._notDefined &&
+    (!req.$action?.rest ||
+      /^(?:tenants|tenantUsers|users)\./.test(req.$action?.name || ''))
+  ) {
     throw new Errors.MoleculerClientError('Not found', 404, 'NOT_FOUND');
   }
 }
@@ -221,6 +226,21 @@ export const AuthType = {
   },
 })
 export default class ApiService extends moleculer.Service {
+  @Method
+  reformatError(error: Errors.MoleculerError) {
+    const code = error.code;
+    if (typeof code !== 'number' || code < 400 || code >= 500) {
+      return {
+        name: 'MoleculerError',
+        message: 'Internal Server Error',
+        code:
+          typeof code === 'number' && code >= 500 && code < 600 ? code : 500,
+        type: 'INTERNAL_SERVER_ERROR',
+      };
+    }
+    return pick(error, 'name', 'message', 'code', 'type', 'data');
+  }
+
   @Action({
     auth: AuthType.PUBLIC,
   })

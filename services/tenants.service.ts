@@ -2,6 +2,7 @@
 
 import moleculer, { Context } from 'moleculer';
 import { Action, Service } from 'moleculer-decorators';
+import pick from 'lodash/pick';
 
 import DbConnection from '../mixins/database.mixin';
 import {
@@ -157,10 +158,12 @@ export interface Tenant extends BaseModelInterface {
   actions: {
     create: {
       rest: null,
+      visibility: 'public',
     },
 
     update: {
-      types: [EndpointType.ADMIN, EndpointType.TENANT_ADMIN],
+      rest: null,
+      visibility: 'public',
     },
 
     remove: {
@@ -171,6 +174,25 @@ export interface Tenant extends BaseModelInterface {
 })
 export default class TenantsService extends moleculer.Service {
   @Action({
+    rest: 'PATCH /:id',
+    types: [EndpointType.ADMIN, EndpointType.TENANT_ADMIN],
+    params: {
+      id: { type: 'number', convert: true, integer: true, min: 1 },
+      name: { type: 'string', optional: true },
+      email: { type: 'string', optional: true },
+      phone: { type: 'string', optional: true },
+      code: { type: 'string', optional: true },
+    },
+  })
+  async updateDetails(ctx: Context) {
+    return ctx.call(
+      'tenants.update',
+      pick(ctx.params, 'id', 'name', 'email', 'phone', 'code')
+    );
+  }
+
+  @Action({
+    visibility: 'public',
     params: {
       authGroup: 'any',
       email: {
