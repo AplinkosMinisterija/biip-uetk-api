@@ -66,3 +66,24 @@ and the real role validator with synthetic identity providers and action
 handlers. It checks anonymous, user, tenant-user, tenant-admin and admin access,
 preserved tenant/profile/user aliases and tenant update field forwarding.
 It does not exercise external auth or persisted membership scopes.
+
+## Local database verification
+
+The optional integration script uses Node 18, the real gateway and database
+services, repository migrations, and a synthetic PostGIS schema. Auth identity
+providers and generation queues are local stand-ins. It also checks persisted
+request visibility and tenant update field forwarding, the default public
+listing, both object-search paths, map geometry population, and generic HTTP
+responses for a missing database relation.
+
+From the repository root, choose a unique Compose project name:
+
+```sh
+docker compose -p uetk-http-local -f test/integration/compose.yml up -d --wait
+docker compose -p uetk-http-local -f test/integration/compose.yml port postgres 5432
+node test/integration/http-contracts.cjs <reported-port>
+docker compose -p uetk-http-local -f test/integration/compose.yml down
+```
+
+The script constructs its own localhost connections and synthetic credentials;
+it does not load application environment files or call external providers.
