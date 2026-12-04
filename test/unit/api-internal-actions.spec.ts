@@ -33,8 +33,32 @@ describe('api gateway blocks internal actions reached by automatic mapping', () 
         },
         internal: { auth: 'PUBLIC', handler: () => 'internal' },
         internalNoAuth: { handler: () => 'internal' },
+        failing: {
+          rest: 'GET /failing',
+          auth: 'PUBLIC',
+          handler: () => {
+            throw new Error('select private_column from synthetic_table');
+          },
+        },
       },
     } as any);
+    for (const name of ['tenants', 'tenantUsers', 'users']) {
+      broker.createService({
+        name,
+        actions: {
+          find: {
+            rest: 'GET /all',
+            auth: 'PUBLIC',
+            handler: () => 'ok',
+          },
+          get: {
+            rest: 'GET /:id',
+            auth: 'PUBLIC',
+            handler: () => 'ok',
+          },
+        },
+      } as any);
+    }
     broker.createService(ApiService as any);
     await broker.start();
     const api: any = broker.getLocalService('api');
@@ -81,5 +105,36 @@ describe('api gateway blocks internal actions reached by automatic mapping', () 
 
   it('blocks $node actions', async () => {
     expect(await get(`${base}/~node/health`)).toBe(404);
+  });
+
+  it.each(['tenants', 'tenantUsers', 'users'])(
+    'blocks direct %s read actions even when the database mixin supplies rest metadata',
+    async (service) => {
+      expect(await get(`${base}/${service}/find`, 'POST')).toBe(404);
+      expect(await get(`${base}/${service}/get`, 'POST')).toBe(404);
+      expect(await get(`${base}/${service}/all`)).toBe(200);
+      expect(await get(`${base}/${service}/17`)).toBe(200);
+    }
+  );
+
+  it('redacts unexpected server errors from the HTTP response', async () => {
+    const result = await new Promise<{ status: number; body: any }>(
+      (resolve) => {
+        http.get(`${base}/probe/failing`, (res) => {
+          let body = '';
+          res.on('data', (part) => (body += part));
+          res.on('end', () =>
+            resolve({ status: res.statusCode, body: JSON.parse(body) })
+          );
+        });
+      }
+    );
+    expect(result.status).toBe(500);
+    expect(result.body).toEqual({
+      name: 'MoleculerError',
+      message: 'Internal Server Error',
+      code: 500,
+      type: 'INTERNAL_SERVER_ERROR',
+    });
   });
 });
